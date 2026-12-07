@@ -1,72 +1,45 @@
-name: Build the PR 1123 staging image
+name: Verify the exported staging image
 on:
   push:
     branches: [staging/image-pr1123-e12d8485-build1]
 permissions:
   contents: read
+  actions: read
 jobs:
-  image:
-    name: AMD64 image and HTTPS health
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Download the pinned OCI artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          persist-credentials: false
-          repository: rishita2023/potpie
-          ref: e12d8485c4a0536108bbf3045a758d6223a62ba4
-      - name: Build the managed ECS runtime
-        run: |
-          test "$(git rev-parse HEAD)" = e12d8485c4a0536108bbf3045a758d6223a62ba4
-          docker build --label org.opencontainers.image.revision=e12d8485c4a0536108bbf3045a758d6223a62ba4 --platform linux/amd64 --file deploy/github-ingestion/Dockerfile --tag ledger-smoke .
-          test "$(docker image inspect ledger-smoke --format '{{.Architecture}}')" = amd64
-          docker run --rm ledger-smoke --help | grep -F dispatcher
-          docker run --rm --entrypoint /opt/ledger/bin/python ledger-smoke -c 'import ssl, os; from event_ledger import dispatcher; assert ssl.create_default_context(cafile=os.environ["PGSSLROOTCERT"]).get_ca_certs()'
-      - name: Check the container HTTPS endpoint
+          artifact-ids: 16027833018
+          run-id: 47745636154
+          github-token: ${{ github.token }}
+          path: image
+          merge-multiple: true
+      - name: Exercise the exact OCI manifest with containerd
         shell: bash
         run: |
           set -euo pipefail
-          tls_dir=$(mktemp -d)
-          trap 'docker rm -f ledger-api >/dev/null 2>&1 || true; rm -rf "$tls_dir"' EXIT
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-            -addext subjectAltName=DNS:localhost -keyout "$tls_dir/key" -out "$tls_dir/cert" 2>/dev/null
-          export LEDGER_TLS_CERT_PEM LEDGER_TLS_KEY_PEM LEDGER_READ_TOKEN GITHUB_WEBHOOK_SECRET
-          LEDGER_READ_TOKEN=$(openssl rand -hex 32)
-          GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)
-          LEDGER_TLS_CERT_PEM=$(cat "$tls_dir/cert")
-          LEDGER_TLS_KEY_PEM=$(cat "$tls_dir/key")
-          docker run -d --name ledger-api \
-            -e LEDGER_TLS_CERT_PEM -e LEDGER_TLS_KEY_PEM \
-            -e LEDGER_FEED_ID=smoke -e LEDGER_ACCOUNT_ID=github:1 -e LEDGER_SOURCE_ID=github:2 \
-            -e LEDGER_READ_TOKEN -e GITHUB_WEBHOOK_SECRET \
-            -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
-            -e AWS_EC2_METADATA_DISABLED=true -e SQS_QUEUE_URL=http://localhost/queue ledger-smoke api
-          for _ in {1..20}; do
-            if docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, urllib.request; c=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]); assert urllib.request.urlopen("https://localhost:8443/healthz", context=c, timeout=2).status == 200' 2>/dev/null; then
+          tarpath=$(find "$PWD/image" -type f -name ledger.oci.tar)
+          echo "32549d0c9da553755885d7f0b47a3be6306457c136c3f68b0da5dcee8ef33630  $tarpath" | sha256sum --check --strict
+          sudo ctr -n ledger-proof images import --digests --base-name localhost/ledger "$tarpath"
+          sudo ctr -n ledger-proof images list
+          ref=$(sudo ctr -n ledger-proof images list | awk '$3=="sha256:54a10ad38a07d87829774877665601893a8cbabf15ea93cf24b2c9ad58c3bdb0" && !ref {ref=$1} END{print ref}')
+          test -n "$ref"
+          app=(sudo ctr -n ledger-proof)
+          "${app[@]}" run --rm "$ref" help /opt/ledger/bin/python -m event_ledger --help | grep -F dispatcher
+          "${app[@]}" run --rm "$ref" ca /opt/ledger/bin/python -c 'import os,ssl; from event_ledger import dispatcher; assert ssl.create_default_context(cafile=os.environ["PGSSLROOTCERT"]).get_ca_certs()'
+          tlsdir=$(mktemp -d)
+          trap 'rm -rf "$tlsdir"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout "$tlsdir/key" -out "$tlsdir/cert" 2>/dev/null
+          "${app[@]}" run -d --net-host --env "LEDGER_TLS_CERT_PEM=$(cat "$tlsdir/cert")" --env "LEDGER_TLS_KEY_PEM=$(cat "$tlsdir/key")" --env "LEDGER_READ_TOKEN=$(openssl rand -hex 32)" --env "GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)" --env LEDGER_FEED_ID=smoke --env LEDGER_ACCOUNT_ID=github:1 --env LEDGER_SOURCE_ID=github:2 --env DATABASE_URL=postgresql://localhost/ledger --env AWS_EC2_METADATA_DISABLED=true --env AWS_DEFAULT_REGION=us-east-1 --env SQS_QUEUE_URL=http://localhost/queue "$ref" health
+          for attempt in {1..25}; do
+            if curl -sf --cacert "$tlsdir/cert" https://localhost:8443/healthz | grep -F '"ready":true'; then
+              echo 'Verified HTTPS 200 on OCI manifest sha256:54a10ad38a07d87829774877665601893a8cbabf15ea93cf24b2c9ad58c3bdb0'
               exit 0
             fi
             sleep 1
           done
-          docker logs ledger-api
           exit 1
-      - name: Export the tested image and its checksum
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v skopeo >/dev/null; then
-            sudo apt-get -qq update
-            sudo apt-get -qq install -y skopeo
-          fi
-          mkdir -p "$RUNNER_TEMP/ledger-image"
-          cd "$RUNNER_TEMP/ledger-image"
-          skopeo copy docker-daemon:ledger-smoke:latest oci-archive:ledger.oci.tar:ledger
-          sha256sum ledger.oci.tar > ledger.oci.sha256
-          docker image inspect --format '{{.Id}}' ledger-smoke > tested-config.sha256
-      - name: Upload the staging image
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ledger-linux-amd64
-          path: ${{ runner.temp }}/ledger-image/
-          retention-days: 1
-          if-no-files-found: error
-          compression-level: 0
